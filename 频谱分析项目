@@ -1,0 +1,101 @@
+name: Build Native Libraries (FFmpeg)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-native-libs.yml'
+env:
+  NDK_VERSION: r26d
+  FFMPEG_VERSION: n8.1.2
+jobs:
+  build-ffmpeg:
+    name: Build FFmpeg (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a]
+        include:
+          - abi: arm64-v8a
+            arch: aarch64
+            cpu: armv8-a
+            clang_prefix: aarch64-linux-android21
+          - abi: armeabi-v7a
+            arch: arm
+            cpu: armv7-a
+            clang_prefix: armv7a-linux-androideabi21
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm yasm
+      - run: |
+          wget -q https://dl.google.com/android/repository/android-ndk-${{ env.NDK_VERSION }}-linux.zip
+          unzip -q android-ndk-${{ env.NDK_VERSION }}-linux.zip
+          echo "NDK_ROOT=$PWD/android-ndk-${{ env.NDK_VERSION }}" >> $GITHUB_ENV
+          echo "TOOLCHAIN=$PWD/android-ndk-${{ env.NDK_VERSION }}/toolchains/llvm/prebuilt/linux-x86_64" >> $GITHUB_ENV
+      - run: git clone --branch ${{ env.FFMPEG_VERSION }} --depth 1 https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+      - run: |
+          cd ffmpeg-src
+          export CC=$TOOLCHAIN/bin/${{ matrix.clang_prefix }}-clang
+          export CXX=$TOOLCHAIN/bin/${{ matrix.clang_prefix }}-clang++
+          export AR=$TOOLCHAIN/bin/llvm-ar
+          export STRIP=$TOOLCHAIN/bin/llvm-strip
+          export NM=$TOOLCHAIN/bin/llvm-nm
+          export RANLIB=$TOOLCHAIN/bin/llvm-ranlib
+          export SYSROOT=$TOOLCHAIN/sysroot
+          ./configure \
+            --prefix=$PWD/../ffmpeg-install \
+            --target-os=android \
+            --arch=${{ matrix.arch }} \
+            --cpu=${{ matrix.cpu }} \
+            --sysroot=$SYSROOT \
+            --cc=$CC --cxx=$CXX --ar=$AR --strip=$STRIP --nm=$NM --ranlib=$RANLIB \
+            --extra-cflags="-O3 -fPIC" \
+            --enable-cross-compile --enable-pic \
+            --disable-debug --disable-stripping \
+            --disable-doc --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages \
+            --disable-ffplay --disable-ffprobe --disable-ffmpeg \
+            --disable-shared --enable-static \
+            --disable-autodetect --disable-network --disable-hwaccels --disable-filters \
+            --disable-encoders --disable-muxers \
+            --disable-devices --disable-avfilter --disable-swscale \
+            --disable-indevs --disable-outdevs \
+            --disable-parsers --enable-parser=aac,aac_latm,ac3,dca,flac,mpegaudio,opus,vorbis,amr,mlp,tak \
+            --disable-decoders --enable-decoder=flac,alac,mp3,mp3float,mp2,mp2float,aac,aac_latm,ac3,eac3,dca,truehd,mlp,opus,vorbis,wmav1,wmav2,wmapro,wmalossless,ape,wavpack,tta,tak,mpc7,mpc8,amrnb,amrwb,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,pcm_s8,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_alaw,pcm_mulaw,adpcm_ms,adpcm_ima_wav,adpcm_ima_qt \
+            --disable-demuxers --enable-demuxer=mp3,flac,ogg,wav,w64,aiff,caf,mov,matroska,asf,xwma,ape,wv,tta,tak,aac,ac3,eac3,dts,dtshd,truehd,mlp,amr,amrnb,amrwb,dsf,iff,mpc,mpc8 \
+            --disable-protocols --enable-protocol=file \
+            --enable-small
+          make -j$(nproc)
+          make install
+      - run: |
+          mkdir -p output/ffmpeg/lib/${{ matrix.abi }}
+          mkdir -p output/ffmpeg/include
+          cp ffmpeg-install/lib/libavformat.a ffmpeg-install/lib/libavcodec.a ffmpeg-install/lib/libswresample.a ffmpeg-install/lib/libavutil.a output/ffmpeg/lib/${{ matrix.abi }}/
+          cp -r ffmpeg-install/include/libavformat ffmpeg-install/include/libavcodec ffmpeg-install/include/libswresample ffmpeg-install/include/libavutil output/ffmpeg/include/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-${{ matrix.abi }}
+          path: output/ffmpeg/
+
+  merge:
+    name: Merge artifacts
+    needs: [build-ffmpeg]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts/
+          merge-multiple: false
+      - run: |
+          set -e
+          mkdir -p native-libs/ffmpeg/lib
+          cp -r artifacts/ffmpeg-arm64-v8a/include native-libs/ffmpeg/include
+          cp -r artifacts/ffmpeg-arm64-v8a/lib/arm64-v8a native-libs/ffmpeg/lib/
+          cp -r artifacts/ffmpeg-armeabi-v7a/lib/armeabi-v7a native-libs/ffmpeg/lib/
+          find native-libs | sort
+          tar czf native-libs.tar.gz native-libs/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-libs-complete
+          path: native-libs.tar.gz
